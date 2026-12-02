@@ -42,6 +42,11 @@ function readWispUrl(raw, variable) {
   }
   if (url.username || url.password || url.search || url.hash) fail("no credentials, query or fragment allowed");
   if (!url.pathname.endsWith("/")) fail(`the path "${url.pathname}" must end with "/"`);
+  // Non-fatal hints for endpoints that browsers usually cannot open. The endpoint itself is never logged.
+  const isIpHost = /^\d{1,3}(\.\d{1,3}){3}$/.test(url.hostname) || url.hostname.startsWith("[");
+  if (url.protocol === "wss:" && isIpHost) console.warn(chalk.yellow(`  warning: a ${variable} entry uses wss:// with a bare IP address. Browsers reject it unless the server has a TLS certificate issued for that IP; use a domain name with a valid certificate.`));
+  if (url.protocol === "ws:") console.warn(chalk.yellow(`  warning: a ${variable} entry uses ws://. Browsers block insecure WebSockets from an https:// site; use wss://.`));
+  if (url.pathname === "/") console.warn(chalk.yellow(`  warning: a ${variable} entry has no path. Most Wisp servers (including Interstellar's own server) listen on /wisp/.`));
   return `${url.protocol}//${url.host}${url.pathname}`;
 }
 
@@ -107,6 +112,26 @@ function encodeWispLists({ preferred, fallback }) {
 
 const NETLIFY_WISP = STATIC_HOST ? resolveNetlifyWisp() : { preferred: [], fallback: [], source: null };
 const NETLIFY_WISP_COUNT = NETLIFY_WISP.preferred.length + NETLIFY_WISP.fallback.length;
+
+async function verifyWispEndpoints(directory, configFile, { preferred, fallback }) {
+  const endpoints = [...preferred, ...fallback].map(url => url.toLowerCase());
+  if (!endpoints.length) return;
+
+  const configNeedles = new Set(endpoints);
+  for (const endpoint of endpoints) {
+    const { host, hostname } = new URL(endpoint);
+    configNeedles.add(host);
+    configNeedles.add(hostname);
+  }
+
+  const leaks = [];
+  for (const file of await collectFiles(directory, name => /\.(m?js|cjs|html|json|css|txt|map)$|^_redirects$|^_headers$/.test(name))) {
+    const needles = file === configFile ? configNeedles : endpoints;
+    const text = (await readFile(file, "utf8")).toLowerCase();
+    if ([...needles].some(needle => text.includes(needle))) leaks.push(`${path.relative(directory, file)} contains an endpoint in plain text`);
+  }
+  if (leaks.length) throw new Error(`wisp endpoints leaked into the build:\n  ${leaks.join("\n  ")}`);
+}
 
 async function removeGhGames(gamesPath) {
   const games = JSON.parse(await readFile(gamesPath, "utf8"));
@@ -2614,18 +2639,9 @@ async function build() {
     await writeFile(path.join(DIST_DIR, "_redirects"), redirects, "utf8");
     await writeFile(path.join(DIST_DIR, "_headers"), NETLIFY_HEADERS, "utf8");
     console.log(chalk.green("  netlify: wrote _redirects and _headers"));
-    const needles = new Set();
-    for (const url of [...NETLIFY_WISP.preferred, ...NETLIFY_WISP.fallback]) {
-      const parsed = new URL(url);
-      for (const needle of [url, parsed.host, parsed.hostname]) needles.add(needle.toLowerCase());
-    }
-    const leaks = [];
-    for (const file of await collectFiles(DIST_DIR, name => /\.(m?js|cjs|html|json|css|txt|map)$|^_redirects$|^_headers$/.test(name))) {
-      const text = (await readFile(file, "utf8")).toLowerCase();
-      for (const needle of needles) if (text.includes(needle)) leaks.push(`${path.relative(DIST_DIR, file)} contains an endpoint in plain text`);
-    }
-    if (leaks.length) throw new Error(`wisp endpoints leaked into the build:\n  ${[...new Set(leaks)].join("\n  ")}`);
-    if (NETLIFY_WISP_COUNT) console.log(chalk.green(`  netlify: ${NETLIFY_WISP_COUNT} Wisp endpoint(s) are not readable anywhere in dist/`));
+    const wispConfigFile = appPlan.get(path.join(JS_DIR, "search.js"))?.fullPath;
+    await verifyWispEndpoints(DIST_DIR, wispConfigFile, NETLIFY_WISP);
+    if (NETLIFY_WISP_COUNT) console.log(chalk.green(`  netlify: ${NETLIFY_WISP_COUNT} Wisp endpoint(s) passed plaintext checks`));
   }
 
   console.log("\nVerifying build...");
